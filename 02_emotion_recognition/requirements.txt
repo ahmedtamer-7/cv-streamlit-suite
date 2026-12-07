@@ -2,8 +2,6 @@
 streamlit>=1.35.0
 torch
 transformers>=4.40.0
-mediapipe==0.10.14
-protobuf<5
 opencv-python-headless
 pillow
 numpy
