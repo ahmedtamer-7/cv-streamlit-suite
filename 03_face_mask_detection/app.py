@@ -1,8 +1,14 @@
-import cv2
+from typing import Any
+
 import numpy as np
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageDraw
 from transformers import pipeline
+
+try:
+    import cv2
+except Exception:
+    cv2 = None
 
 MODEL_ID = "openai/clip-vit-base-patch32"
 CANDIDATE_LABELS = [
@@ -13,11 +19,15 @@ MAX_IMAGE_DIM = 1024
 
 
 @st.cache_resource(show_spinner="Loading mask classification model...")
-def load_inference_engine():
-    # تحميل نموذج CLIP على المعالج المركزي مع كاشف الوجوه المدمج في OpenCV
+def load_inference_engine() -> tuple[Any, Any]:
+    # تحميل نموذج CLIP والتحقق الآمن من سلامة حزمة OpenCV قبل تهيئة الكاشف
     classifier = pipeline("zero-shot-image-classification", model=MODEL_ID, device="cpu")
-    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    detector = cv2.CascadeClassifier(cascade_path)
+    detector = None
+    if cv2 is not None and hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        candidate = cv2.CascadeClassifier(cascade_path)
+        if not candidate.empty():
+            detector = candidate
     return classifier, detector
 
 
@@ -28,7 +38,36 @@ def preprocess_image(uploaded_file) -> tuple[Image.Image, np.ndarray]:
     return pil_img, np.array(pil_img)
 
 
-def classify_crop(crop_pil: Image.Image, classifier) -> tuple[str, float]:
+def detect_faces(rgb_array: np.ndarray, detector: Any) -> list[tuple[int, int, int, int]]:
+    if detector is None or cv2 is None or not hasattr(cv2, "cvtColor"):
+        return []
+    gray = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2GRAY)
+    faces = detector.detectMultiScale(
+        gray,
+        scaleFactor=1.1,
+        minNeighbors=4,
+        minSize=(40, 40),
+    )
+    return [(int(x), int(y), int(w), int(h)) for (x, y, w, h) in faces]
+
+
+def draw_box_with_label(
+    image: Image.Image,
+    box: tuple[int, int, int, int],
+    label: str,
+    color: tuple[int, int, int],
+) -> None:
+    draw = ImageDraw.Draw(image)
+    x1, y1, x2, y2 = box
+    draw.rectangle([x1, y1, x2, y2], outline=color, width=3)
+    text_y = max(0, y1 - 18)
+    box_x2 = min(image.width, max(x1 + 1, x1 + len(label) * 7 + 8))
+    box_y2 = min(image.height, max(text_y + 1, text_y + 16))
+    draw.rectangle([x1, text_y, box_x2, box_y2], fill=color)
+    draw.text((x1 + 4, text_y + 2), label, fill=(255, 255, 255))
+
+
+def classify_crop(crop_pil: Image.Image, classifier: Any) -> tuple[str, float]:
     preds = classifier(crop_pil, candidate_labels=CANDIDATE_LABELS)
     top = preds[0]
     status = "MASK" if top["label"] == CANDIDATE_LABELS[0] else "NO MASK"
@@ -38,32 +77,23 @@ def classify_crop(crop_pil: Image.Image, classifier) -> tuple[str, float]:
 def run_mask_inference(
     pil_img: Image.Image,
     rgb_array: np.ndarray,
-    classifier,
-    detector: cv2.CascadeClassifier,
-) -> tuple[np.ndarray, list[dict], bool]:
-    annotated = rgb_array.copy()
-    height, width, _ = annotated.shape
+    classifier: Any,
+    detector: Any,
+) -> tuple[Image.Image, list[dict], bool]:
+    annotated = pil_img.copy()
+    height, width, _ = rgb_array.shape
     records = []
     fallback_used = False
 
-    faces = ()
-    if not detector.empty():
-        gray = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2GRAY)
-        faces = detector.detectMultiScale(
-            gray,
-            scaleFactor=1.1,
-            minNeighbors=4,
-            minSize=(40, 40),
-        )
-
+    faces = detect_faces(rgb_array, detector)
     for idx, (x, y, w, h) in enumerate(faces, start=1):
-        # توسيع طفيف للإطار لضمان شمول منطقة الذقن والكمامة داخل القص
+        # توسيع طفيف للإطار لضمان شمول منطقة الذقن والكمامة بالكامل
         pad_x = int(w * 0.1)
         pad_y = int(h * 0.15)
-        x1 = max(0, int(x) - pad_x)
-        y1 = max(0, int(y) - pad_y)
-        x2 = min(width, int(x + w) + pad_x)
-        y2 = min(height, int(y + h) + pad_y)
+        x1 = max(0, x - pad_x)
+        y1 = max(0, y - pad_y)
+        x2 = min(width, x + w + pad_x)
+        y2 = min(height, y + h + pad_y)
 
         if x2 <= x1 or y2 <= y1:
             continue
@@ -72,20 +102,11 @@ def run_mask_inference(
         status, score = classify_crop(face_crop, classifier)
         color = (0, 200, 0) if status == "MASK" else (220, 30, 30)
 
-        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3)
-        cv2.putText(
-            annotated,
-            f"#{idx} {status} ({score:.1f}%)",
-            (x1, max(25, y1 - 10)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            color,
-            2,
-        )
+        draw_box_with_label(annotated, (x1, y1, x2, y2), f"#{idx} {status} ({score:.1f}%)", color)
         records.append({"Face ID": idx, "Status": status, "Confidence (%)": score})
 
     if not records:
-        # مسار احتياطي إلزامي لأن تغطية الوجه بالكمامة قد تمنع كاشف Haar من رصد الإطار
+        # مسار احتياطي إلزامي لتصنيف الإطار الكامل عند غياب المربع
         fallback_used = True
         status, score = classify_crop(pil_img, classifier)
         records.append({"Face ID": 1, "Status": status, "Confidence (%)": score})
@@ -96,7 +117,7 @@ def run_mask_inference(
 def main() -> None:
     st.set_page_config(page_title="Face Mask Detection", layout="wide")
     st.title("Face Mask Detection System")
-    st.caption(f"Detector: OpenCV Haar Cascade | Classifier: {MODEL_ID}")
+    st.caption(f"Classifier: {MODEL_ID}")
 
     classifier, detector = load_inference_engine()
     uploaded_file = st.file_uploader("Upload Image", type=["jpg", "jpeg", "png"])
@@ -110,7 +131,7 @@ def main() -> None:
                 )
 
             if fallback_used:
-                st.warning("No face bounding box localized; classification executed on the full frame.")
+                st.info("Classification executed on the full frame.")
 
             mask_count = sum(1 for r in records if r["Status"] == "MASK")
             no_mask_count = len(records) - mask_count
