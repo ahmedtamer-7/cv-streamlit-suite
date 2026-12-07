@@ -1,5 +1,4 @@
 import cv2
-import mediapipe as mp
 import numpy as np
 import streamlit as st
 from PIL import Image
@@ -15,12 +14,10 @@ MAX_IMAGE_DIM = 1024
 
 @st.cache_resource(show_spinner="Loading mask classification model...")
 def load_inference_engine():
-    # تحميل نموذج CLIP للتصنيف الصفري بجانب كاشف الوجوه من MediaPipe
-    classifier = pipeline("zero-shot-image-classification", model=MODEL_ID, device=-1)
-    detector = mp.solutions.face_detection.FaceDetection(
-        model_selection=1,
-        min_detection_confidence=0.4,
-    )
+    # تحميل نموذج CLIP على المعالج المركزي مع كاشف الوجوه المدمج في OpenCV
+    classifier = pipeline("zero-shot-image-classification", model=MODEL_ID, device="cpu")
+    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+    detector = cv2.CascadeClassifier(cascade_path)
     return classifier, detector
 
 
@@ -38,28 +35,35 @@ def classify_crop(crop_pil: Image.Image, classifier) -> tuple[str, float]:
     return status, round(float(top["score"]) * 100.0, 2)
 
 
-def run_mask_inference(pil_img: Image.Image, rgb_array: np.ndarray, classifier, detector) -> tuple[np.ndarray, list[dict], bool]:
+def run_mask_inference(
+    pil_img: Image.Image,
+    rgb_array: np.ndarray,
+    classifier,
+    detector: cv2.CascadeClassifier,
+) -> tuple[np.ndarray, list[dict], bool]:
     annotated = rgb_array.copy()
     height, width, _ = annotated.shape
-    results = detector.process(rgb_array)
     records = []
     fallback_used = False
 
-    if not results.detections:
-        fallback_used = True
-        status, score = classify_crop(pil_img, classifier)
-        records.append({"Face ID": 1, "Status": status, "Confidence (%)": score})
-        return annotated, records, fallback_used
+    faces = ()
+    if not detector.empty():
+        gray = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2GRAY)
+        faces = detector.detectMultiScale(
+            gray,
+            scaleFactor=1.1,
+            minNeighbors=4,
+            minSize=(40, 40),
+        )
 
-    for idx, det in enumerate(results.detections, start=1):
-        bbox = det.location_data.relative_bounding_box
-        # توسيع طفيف حول إطار الوجه لضمان شمول منطقة الذقن والكمامة بالكامل
-        pad_x = int(bbox.width * width * 0.1)
-        pad_y = int(bbox.height * height * 0.15)
-        x1 = max(0, int(bbox.xmin * width) - pad_x)
-        y1 = max(0, int(bbox.ymin * height) - pad_y)
-        x2 = min(width, int((bbox.xmin + bbox.width) * width) + pad_x)
-        y2 = min(height, int((bbox.ymin + bbox.height) * height) + pad_y)
+    for idx, (x, y, w, h) in enumerate(faces, start=1):
+        # توسيع طفيف للإطار لضمان شمول منطقة الذقن والكمامة داخل القص
+        pad_x = int(w * 0.1)
+        pad_y = int(h * 0.15)
+        x1 = max(0, int(x) - pad_x)
+        y1 = max(0, int(y) - pad_y)
+        x2 = min(width, int(x + w) + pad_x)
+        y2 = min(height, int(y + h) + pad_y)
 
         if x2 <= x1 or y2 <= y1:
             continue
@@ -80,13 +84,19 @@ def run_mask_inference(pil_img: Image.Image, rgb_array: np.ndarray, classifier, 
         )
         records.append({"Face ID": idx, "Status": status, "Confidence (%)": score})
 
+    if not records:
+        # مسار احتياطي إلزامي لأن تغطية الوجه بالكمامة قد تمنع كاشف Haar من رصد الإطار
+        fallback_used = True
+        status, score = classify_crop(pil_img, classifier)
+        records.append({"Face ID": 1, "Status": status, "Confidence (%)": score})
+
     return annotated, records, fallback_used
 
 
 def main() -> None:
     st.set_page_config(page_title="Face Mask Detection", layout="wide")
     st.title("Face Mask Detection System")
-    st.caption(f"Detector: MediaPipe FaceDetection | Classifier: {MODEL_ID}")
+    st.caption(f"Detector: OpenCV Haar Cascade | Classifier: {MODEL_ID}")
 
     classifier, detector = load_inference_engine()
     uploaded_file = st.file_uploader("Upload Image", type=["jpg", "jpeg", "png"])
@@ -100,7 +110,7 @@ def main() -> None:
                 )
 
             if fallback_used:
-                st.warning("No face bounding box detected; classification ran on the full frame.")
+                st.warning("No face bounding box localized; classification executed on the full frame.")
 
             mask_count = sum(1 for r in records if r["Status"] == "MASK")
             no_mask_count = len(records) - mask_count
@@ -112,10 +122,10 @@ def main() -> None:
 
             col1, col2 = st.columns([3, 2])
             with col1:
-                st.image(annotated, caption="Detection Output", use_container_width=True)
+                st.image(annotated, caption="Detection Output")
             with col2:
                 st.subheader("Compliance Report")
-                st.dataframe(records, use_container_width=True, hide_index=True)
+                st.dataframe(records, hide_index=True)
         except Exception as exc:
             st.error(f"Inference failed: {exc}")
 
